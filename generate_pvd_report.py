@@ -343,6 +343,184 @@ def fmt_pct(x):
     return f"{round(x, 2):.2f}".rstrip("0").rstrip(".")
 
 
+# ─── SUBMISSION-BACKED SECTIONS (replaces the Power-Automate workbook) ────────
+# Sam, 2026-12-09: the tables Power Automate used to write into the workbook
+# (PTO, SV1 delays, skipped jobs, flags, missing punches, breaks, station
+# audits) now come STRAIGHT from the triggering JotForm submission on the
+# report form (252504858606058). PA truncated multi-row inputs — a night with
+# three flags shipped as one (submission 6725034754196621543, 2026-12-07) —
+# and the workbook is dead weight besides. Each of these is a JotForm
+# input-table field whose answer is a JSON array of row objects, or null when
+# the submitter added no rows. Security tests (item 8 / sections[9]) still read
+# the workbook, as do the section TITLES; everything else here is self-sourced.
+JF_SECTION_QIDS = {
+    "pto": "4", "sv1": "26", "skip": "9", "flags": "10",
+    "punches": "18", "breaks": "20", "audits": "31",
+}
+
+# (field key in the submission, display header in the report). A spec of None
+# means "show whatever keys the rows carry, in order" — used where the field
+# has no fixed, renamed layout (SV1 has never been populated; skips read fine
+# as-entered).
+PTO_COLS = [("Employee Name", "Emp Name"), ("Employee ID", "Emp ID"),
+            ("Start Date", "Start Date"), ("End Date", "End Date"),
+            ("Status", "Status")]
+FLAG_COLS = [("Tail Number", "Tail"), ("Start Time", "Start Time"),
+             ("End Time", "End Time"), ("Completion Time", "Job Time"),
+             ("Scanned By", "Scanned By"), ("Mobile Device Logged", "Mobile"),
+             ("Flag Note", "Notes")]
+PUNCH_COLS = [("Employee Name", "Emp Name"), ("Employee ID", "Emp ID"),
+              ("Labor Assignment", "Labor Assignment"), ("Date", "Date"),
+              ("Missing Type", "Type")]
+BREAK_COLS = [("Employee Name", "Emp Name"), ("Employee ID", "Emp ID"),
+              ("Labor Assignment", "Labor Assignment"), ("Date", "Date")]
+AUDIT_COLS = [("Date", "Date"), ("Tail Number", "Tail Number"),
+              ("Review Score", "Review Score")]
+
+_TIME_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
+
+
+def _fmt_cell(val):
+    """Normalize one submission cell for the PDF: trim stray whitespace/tabs,
+    render a bare 24-hour HH:MM as 12-hour (so hand-entered flag times read
+    like the rest of the report), and XML-escape the result — flag notes are
+    free text and an unescaped '&' or '<' would break the ReportLab cell."""
+    from xml.sax.saxutils import escape
+    s = ("" if val is None else str(val)).strip()
+    m = _TIME_RE.match(s)
+    if m:
+        h, mi = int(m.group(1)), int(m.group(2))
+        if 0 <= h < 24 and 0 <= mi < 60:
+            t = time(h, mi)
+            s = (t.strftime("%-I:%M %p") if sys.platform != "win32"
+                 else t.strftime("%#I:%M %p"))
+    return escape(s)
+
+
+def _jf_table_rows(sub, qid):
+    """Decode an input-table field into a list of non-empty row dicts. JotForm
+    stores the answer as a JSON-array string (or null / '' when there are no
+    rows); a shape we don't recognize yields no rows rather than an error, so
+    a surprise never takes the whole report down."""
+    ans = ((sub or {}).get("answers", {}).get(qid) or {}).get("answer")
+    if not ans:
+        return []
+    if isinstance(ans, list):
+        rows = ans
+    elif isinstance(ans, str):
+        s = ans.strip()
+        if not s.startswith("["):
+            return []
+        try:
+            rows = json.loads(s)
+        except Exception:  # noqa: BLE001
+            print(f"WARNING: JotForm field {qid} did not parse as JSON array.")
+            return []
+    else:
+        return []
+    return [r for r in rows if isinstance(r, dict)
+            and any(str(v).strip() for v in r.values())]
+
+
+def _submission_section(title, text, rows, columns):
+    """A data-backed section dict (same shape as the aa_jobs sections) built
+    from submission rows. `columns` is a list of (field_key, header) pairs, or
+    None to show the rows' own keys in order."""
+    if columns is None:
+        keys = list(rows[0].keys()) if rows else []
+        columns = [(k, k) for k in keys]
+    data = [[h for _, h in columns]]
+    for r in rows:
+        data.append([_fmt_cell(r.get(k, "")) for k, _ in columns])
+    return {"title": title, "text": text, "count": len(rows),
+            "data": data if rows else [],
+            "col_start": None, "row_start": None, "row_end": None,
+            "col_end": None}
+
+
+def _audit_text(rows):
+    """Station-audit sentence: mirrors the workbook's single-audit wording
+    ('There was 1 Station Audit, with a score of N%') and extends the plural
+    to an average over the parseable scores."""
+    n = len(rows)
+    if n == 0:
+        return "None to Report"
+    scores = []
+    for r in rows:
+        m = re.search(r"-?\d+(?:\.\d+)?", str(r.get("Review Score", "")))
+        if m:
+            scores.append(float(m.group()))
+    if n == 1:
+        tail = f", with a score of {fmt_pct(scores[0])}%" if scores else ""
+        return f"There was 1 Station Audit{tail}"
+    tail = (f", with an average score of {fmt_pct(sum(scores)/len(scores))}%"
+            if scores else "")
+    return f"There were {n} Station Audits{tail}"
+
+
+def apply_submission_sections(sections, sub):
+    """Overwrite the seven PA-era workbook tables with the submission's own
+    input-table fields, keeping each section's workbook TITLE. No-op when
+    there is no submission (the workbook values, stale as they are, then
+    stand in rather than blanking the report). Security tests (sections[9])
+    are deliberately untouched."""
+    if not sub:
+        print("No JotForm submission - leaving the workbook-backed sections.")
+        return
+    pto = _jf_table_rows(sub, JF_SECTION_QIDS["pto"])
+    sections[2].update(_submission_section(
+        sections[2]["title"],
+        ("There is 1 PTO Request Active" if len(pto) == 1
+         else f"There are {len(pto)} PTO Requests Active"),
+        pto, PTO_COLS))
+
+    sv1 = _jf_table_rows(sub, JF_SECTION_QIDS["sv1"])
+    sections[6].update(_submission_section(
+        sections[6]["title"],
+        ("There is 1 SV1 Delay to Report" if len(sv1) == 1
+         else f"There are {len(sv1)} SV1 Delays to Report"),
+        sv1, None))
+
+    skip = _jf_table_rows(sub, JF_SECTION_QIDS["skip"])
+    sections[7].update(_submission_section(
+        sections[7]["title"],
+        ("There was 1 Skipped Job" if len(skip) == 1
+         else f"There were {len(skip)} Skipped Jobs"),
+        skip, None))
+
+    flags = _jf_table_rows(sub, JF_SECTION_QIDS["flags"])
+    sections[8].update(_submission_section(
+        sections[8]["title"],
+        ("There was 1 flag in date range." if len(flags) == 1
+         else f"There were {len(flags)} flags in date range."),
+        flags, FLAG_COLS))
+
+    punches = _jf_table_rows(sub, JF_SECTION_QIDS["punches"])
+    sections[14].update(_submission_section(
+        sections[14]["title"],
+        ("None to Report" if not punches
+         else "There was 1 Timecard Punch missing" if len(punches) == 1
+         else f"There were {len(punches)} Timecard Punches missing"),
+        punches, PUNCH_COLS))
+
+    breaks = _jf_table_rows(sub, JF_SECTION_QIDS["breaks"])
+    sections[15].update(_submission_section(
+        sections[15]["title"],
+        ("None to Report" if not breaks
+         else "There was 1 Employee Break missing" if len(breaks) == 1
+         else f"There were {len(breaks)} Employee Breaks missing"),
+        breaks, BREAK_COLS))
+
+    audits = _jf_table_rows(sub, JF_SECTION_QIDS["audits"])
+    sections[16].update(_submission_section(
+        sections[16]["title"], _audit_text(audits), audits, AUDIT_COLS))
+    print(f"Submission sections: PTO={len(pto)} SV1={len(sv1)} "
+          f"skip={len(skip)} flags={len(flags)} punches={len(punches)} "
+          f"breaks={len(breaks)} audits={len(audits)}.")
+
+
+
+
 # ─── DIRECT-SOURCE SECTIONS (replaces the workbook's Power Query layer) ───────
 # The LMS / Safety101 tables inside PVD Tables.xlsx are Power Query connections
 # whose cached values only refresh when a human opens the file in desktop
@@ -359,6 +537,7 @@ S101_EXPIRING_PATH  = ("/Safety101/S101 Compliance/"
                        "Foxtrot Aviation Services Entire Organization"
                        " Expiring Training.csv")
 S101_DATA_PATH      = "/Safety101/S101 Compliance/Safety101 Data.csv"
+AA_LMS_PATH         = "/Power Flows/AA Cabin/AA LMS.csv"
 
 LMS_LOCATIONS  = {"PVD AA CAB"}  # learner_transcript Location
 S101_LOCATIONS = {"PVD AA CAB"}  # Safety101 Data Location
@@ -455,6 +634,57 @@ def build_tests_section(wb, start_date, end_date):
     data = ([["Date", "Tester", "Employee", "Outcome", "Notes"]] + rows
             if rows else [])
     return {'text': text, 'count': n, 'data': data}
+
+
+def build_aa_hub_section(csv_bytes, as_of, station):
+    """AA Learning Hub section from the station's rows of AA LMS.csv — the
+    company-wide AA.com training export that refreshes daily (Sam, 2026-12-09).
+    Replaces the hand-exported 'AA Learning Hub Transcript.xlsx', which froze
+    on 2026-12-05 and kept reporting 12 STL courses overdue that crews had
+    already cleared. Filter is by the AA 'Location' code (STL / PVD). The
+    overdue/due-soon definitions are unchanged: a course is overdue when its
+    status is 'Overdue', or 'Incomplete' and past its due date; due soon when
+    'Incomplete' and due within a week. The expiration statuses the new export
+    carries ('Expiring Soon' / 'Expired') are a Safety101 concern and are not
+    counted here."""
+    rows = [r for r in read_csv_dicts(csv_bytes)
+            if (r.get("Location") or "").strip() == station]
+    today = date.today()
+    week  = today + timedelta(days=7)
+    people, n_overdue, n_due = {}, 0, 0
+    for r in rows:
+        stat = (r.get("Completion Status") or "").strip()
+        due_d = None
+        for fmt in ("%m/%d/%Y", "%m/%d/%y"):
+            try:
+                due_d = datetime.strptime((r.get("Due Date") or "").strip(),
+                                          fmt).date()
+                break
+            except ValueError:
+                pass
+        is_overdue  = (stat == "Overdue") or (
+            stat == "Incomplete" and due_d and due_d < today)
+        is_due_soon = (stat == "Incomplete" and due_d
+                       and today <= due_d < week)
+        if not (is_overdue or is_due_soon):
+            continue
+        name  = (f"{str(r.get('First Name','')).title()} "
+                 f"{str(r.get('Last Name','')).title()}").strip()
+        label = str(r.get("Activity Name", "")).strip()
+        if due_d:
+            label += f" (due {due_d.month}/{due_d.day})"
+        if is_overdue:
+            n_overdue += 1
+        else:
+            n_due += 1
+        people.setdefault(name, []).append(label)
+    text = (f"As of {as_of.month}/{as_of.day}, there are {n_overdue} Overdue "
+            f"AA Training Courses, and {n_due} Courses Due in the Next Week.")
+    data = [["Employee", "Overdue / Due Soon Courses"]]
+    for name in sorted(people, key=str.lower):
+        data.append([name, "; ".join(people[name])])
+    return {'text': text, 'count': n_overdue + n_due,
+            'data': data if people else []}
 
 
 # ─── TABLE HELPERS ────────────────────────────────────────────────────────────
@@ -564,7 +794,7 @@ def build_pdf_bytes(ws_email, ws_jobs, date_line, sections, lms_section,
                    1.2*inch, 0.5*inch, 3.3*inch]
     mp_widths   = [1.8*inch, 0.8*inch, 1.5*inch, 1.2*inch, 1.2*inch]
     eb_widths   = [1.8*inch, 0.8*inch, 1.7*inch, 1.5*inch]
-    audit_widths = [1.2*inch, 1.5*inch, 1.5*inch, 3.3*inch]
+    audit_widths = [1.3*inch, 1.6*inch, 1.4*inch]  # Date / Tail Number / Review Score
     forms_widths = [0.8*inch, 0.6*inch, 0.75*inch, 0.75*inch, 2.5*inch, 2.1*inch]
     qr_widths   = [0.8*inch, 0.75*inch, 0.75*inch, 0.7*inch,
                    0.7*inch, 0.7*inch, 1.4*inch, 0.5*inch, 0.7*inch]
@@ -655,8 +885,15 @@ def main():
     ws_email = wb['Email Generation']
     ws_jobs  = wb['Sheet1'] if 'Sheet1' in wb.sheetnames else None  # retired: Job Details now come from AA Debriefs.csv
 
-    # 3. Read submission ID and dates
-    submission_id = str(ws_email['B1'].value or "report")
+    # 3. Read the run's JotForm submission, ID and dates. The submission
+    # (form 252504858606058) is the source of truth for the recap dates,
+    # the dashboard screenshot and — as of 2026-12-09 — the seven tables
+    # that used to arrive via Power Automate. It is fetched once, memoized.
+    sub = _jf_latest_submission()
+
+    # Prefer the actual submission id for the PDF filenames (Sam, 2026-12-09):
+    # the workbook's B1 is a PA artifact and goes stale once PA is retired.
+    submission_id = str((sub or {}).get("id") or ws_email['B1'].value or "report")
     if submission_id.startswith('_'):
         submission_id = submission_id[1:]
 
@@ -664,7 +901,7 @@ def main():
     # 2026-11-25): the PA step that maintained the workbook's Start/End
     # Date cells froze on 2026-11-13 and the submission is the source of
     # truth anyway. The workbook cells remain only as a loud fallback.
-    start_date_raw, end_date_raw = jf_date_range(_jf_latest_submission())
+    start_date_raw, end_date_raw = jf_date_range(sub)
     if not start_date_raw:
         print("WARNING: no JotForm date range - falling back to the "
               "workbook's Start/End Date cells (stale since 2026-11-13).")
@@ -712,9 +949,12 @@ def main():
     s101_rows = read_csv_dicts(download_source(token, S101_DATA_PATH))
     sections[4].update(build_s101_section(exp_rows, s101_rows))
 
-    # AA Learning Hub: no PVD source exists — keep the workbook's static text,
-    # suppress the (broken #REF!) table range.
-    sections[5]['data'] = []
+    # AA Learning Hub: now sourced from AA LMS.csv (Sam, 2026-12-09), which
+    # carries PVD rows — the station finally has a live source instead of the
+    # workbook's frozen placeholder.
+    sections[5].update(build_aa_hub_section(
+        download_source(token, AA_LMS_PATH),
+        source_last_modified(token, AA_LMS_PATH), JF_STATION))
 
     # Security tests: the Email Generation FILTER for this section is #REF!;
     # read the Tests sheet directly instead.
@@ -741,6 +981,12 @@ def main():
             "12. Physical Security Search Forms Required:",
             download_source(token, DEBRIEFS_PATH),
             "PVD", start_date_raw, end_date_raw)
+
+    # 4c. Replace the Power-Automate-written tables with the submission's own
+    # input-table fields (PTO, SV1, skips, flags, punches, breaks, audits).
+    # Runs after the item-number fix so the station-audit title keeps its "11."
+    print("Reading submission-backed sections (form 252504858606058)...")
+    apply_submission_sections(sections, sub)
 
     lms_section = (
         sections[13] if sections[13]['count'] < sections[3]['count']
