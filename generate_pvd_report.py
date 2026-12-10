@@ -537,6 +537,7 @@ S101_EXPIRING_PATH  = ("/Safety101/S101 Compliance/"
                        "Foxtrot Aviation Services Entire Organization"
                        " Expiring Training.csv")
 S101_DATA_PATH      = "/Safety101/S101 Compliance/Safety101 Data.csv"
+AA_LMS_PATH         = "/Power Flows/AA Cabin/AA LMS.csv"
 
 LMS_LOCATIONS  = {"PVD AA CAB"}  # learner_transcript Location
 S101_LOCATIONS = {"PVD AA CAB"}  # Safety101 Data Location
@@ -633,6 +634,57 @@ def build_tests_section(wb, start_date, end_date):
     data = ([["Date", "Tester", "Employee", "Outcome", "Notes"]] + rows
             if rows else [])
     return {'text': text, 'count': n, 'data': data}
+
+
+def build_aa_hub_section(csv_bytes, as_of, station):
+    """AA Learning Hub section from the station's rows of AA LMS.csv — the
+    company-wide AA.com training export that refreshes daily (Sam, 2026-12-09).
+    Replaces the hand-exported 'AA Learning Hub Transcript.xlsx', which froze
+    on 2026-12-05 and kept reporting 12 STL courses overdue that crews had
+    already cleared. Filter is by the AA 'Location' code (STL / PVD). The
+    overdue/due-soon definitions are unchanged: a course is overdue when its
+    status is 'Overdue', or 'Incomplete' and past its due date; due soon when
+    'Incomplete' and due within a week. The expiration statuses the new export
+    carries ('Expiring Soon' / 'Expired') are a Safety101 concern and are not
+    counted here."""
+    rows = [r for r in read_csv_dicts(csv_bytes)
+            if (r.get("Location") or "").strip() == station]
+    today = date.today()
+    week  = today + timedelta(days=7)
+    people, n_overdue, n_due = {}, 0, 0
+    for r in rows:
+        stat = (r.get("Completion Status") or "").strip()
+        due_d = None
+        for fmt in ("%m/%d/%Y", "%m/%d/%y"):
+            try:
+                due_d = datetime.strptime((r.get("Due Date") or "").strip(),
+                                          fmt).date()
+                break
+            except ValueError:
+                pass
+        is_overdue  = (stat == "Overdue") or (
+            stat == "Incomplete" and due_d and due_d < today)
+        is_due_soon = (stat == "Incomplete" and due_d
+                       and today <= due_d < week)
+        if not (is_overdue or is_due_soon):
+            continue
+        name  = (f"{str(r.get('First Name','')).title()} "
+                 f"{str(r.get('Last Name','')).title()}").strip()
+        label = str(r.get("Activity Name", "")).strip()
+        if due_d:
+            label += f" (due {due_d.month}/{due_d.day})"
+        if is_overdue:
+            n_overdue += 1
+        else:
+            n_due += 1
+        people.setdefault(name, []).append(label)
+    text = (f"As of {as_of.month}/{as_of.day}, there are {n_overdue} Overdue "
+            f"AA Training Courses, and {n_due} Courses Due in the Next Week.")
+    data = [["Employee", "Overdue / Due Soon Courses"]]
+    for name in sorted(people, key=str.lower):
+        data.append([name, "; ".join(people[name])])
+    return {'text': text, 'count': n_overdue + n_due,
+            'data': data if people else []}
 
 
 # ─── TABLE HELPERS ────────────────────────────────────────────────────────────
@@ -897,9 +949,12 @@ def main():
     s101_rows = read_csv_dicts(download_source(token, S101_DATA_PATH))
     sections[4].update(build_s101_section(exp_rows, s101_rows))
 
-    # AA Learning Hub: no PVD source exists — keep the workbook's static text,
-    # suppress the (broken #REF!) table range.
-    sections[5]['data'] = []
+    # AA Learning Hub: now sourced from AA LMS.csv (Sam, 2026-12-09), which
+    # carries PVD rows — the station finally has a live source instead of the
+    # workbook's frozen placeholder.
+    sections[5].update(build_aa_hub_section(
+        download_source(token, AA_LMS_PATH),
+        source_last_modified(token, AA_LMS_PATH), JF_STATION))
 
     # Security tests: the Email Generation FILTER for this section is #REF!;
     # read the Tests sheet directly instead.
